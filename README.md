@@ -9,7 +9,7 @@ This system enables B2B users (inventory managers, procurement specialists) to u
 ### Key Features
 
 - **Image Upload & Processing**: Support for JPG, JPEG, PNG images up to 10MB
-- **LLaVA Integration**: Uses local LLaVA model via Ollama for image analysis
+- **Meta Llama 4 Maverick Integration**: Uses OpenRouter API with latest Llama 4 Maverick model for superior image analysis
 - **Smart Keyword Extraction**: Advanced NLP for extracting B2B-relevant keywords
 - **Mock B2B Search**: Simulated B2B product search with realistic results
 - **Web Demo Interface**: User-friendly web interface for testing
@@ -20,8 +20,8 @@ This system enables B2B users (inventory managers, procurement specialists) to u
 
 ```
 ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
-│   Web Interface │    │   FastAPI       │    │   LLaVA Model   │
-│   (HTML/JS)     │◄──►│   Backend       │◄──►│   (via Ollama)  │
+│   Web Interface │    │   FastAPI       │    │ Llama 4 Maverick│
+│   (HTML/JS)     │◄──►│   Backend       │◄──►│ (via OpenRouter)│
 └─────────────────┘    └─────────────────┘    └─────────────────┘
                               │
                               ▼
@@ -36,8 +36,8 @@ This system enables B2B users (inventory managers, procurement specialists) to u
 ### Prerequisites
 
 - Python 3.10+
-- [Ollama](https://ollama.ai/) installed and running
-- LLaVA model downloaded in Ollama
+- OpenRouter API key (for Meta Llama 4 Maverick)
+- Internet connection for hosted AI model
 
 ### Installation
 
@@ -52,16 +52,10 @@ This system enables B2B users (inventory managers, procurement specialists) to u
    pip install -r requirements.txt
    ```
 
-3. **Set up Ollama and LLaVA**
+3. **Set up OpenRouter API**
    ```bash
-   # Install Ollama (if not already installed)
-   curl -fsSL https://ollama.ai/install.sh | sh
-   
-   # Pull LLaVA model
-   ollama pull llava:13b
-   
-   # Start Ollama service
-   ollama serve
+   # Get your free API key from https://openrouter.ai/
+   # Add it to your .env file
    ```
 
 4. **Configure environment**

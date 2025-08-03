@@ -9,10 +9,12 @@ from typing import Optional, List
 from dotenv import load_dotenv
 
 from app.models.schemas import ImageSearchResponse, ImageUploadRequest
-from app.services.llava_service import LLaVAService
+from app.services.multi_api_llava_service import MultiAPILLaVAService
 from app.services.search_service import B2BSearchService
 from app.utils.image_processor import ImageProcessor
 from app.utils.keyword_extractor import KeywordExtractor
+from app.services.memory_manager import memory_manager
+from app.middleware.memory_middleware import MemoryManagementMiddleware
 
 load_dotenv()
 
@@ -40,24 +42,24 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Add memory management middleware
+app.add_middleware(MemoryManagementMiddleware, memory_threshold=0.8)
+
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 # Initialize services
-llava_service = LLaVAService(
-    ollama_host=os.getenv("OLLAMA_HOST", "http://localhost:11434"),
-    model=os.getenv("LLAVA_MODEL", "llava:13b")
-)
+llava_service = MultiAPILLaVAService()
 
 search_service = B2BSearchService(
     api_url=os.getenv("B2B_SEARCH_API_URL"),
     api_key=os.getenv("B2B_API_KEY")
 )
 
-image_processor = ImageProcessor(max_size=(1024, 1024))
+image_processor = ImageProcessor(max_size=(768, 768))  # Reduced for memory efficiency
 keyword_extractor = KeywordExtractor()
 
 ALLOWED_EXTENSIONS = os.getenv("ALLOWED_EXTENSIONS", "jpg,jpeg,png").split(",")
-MAX_IMAGE_SIZE = int(os.getenv("MAX_IMAGE_SIZE", "10485760"))
+MAX_IMAGE_SIZE = int(os.getenv("MAX_IMAGE_SIZE", "5242880"))  # Reduced from 10MB to 5MB
 
 @app.get("/", response_class=HTMLResponse)
 async def root():
@@ -81,6 +83,7 @@ async def root():
 async def health_check():
     """Health check endpoint"""
     llava_status = await llava_service.health_check()
+    memory_stats = memory_manager.get_memory_stats()
     
     return {
         "status": "healthy" if llava_status else "degraded",
@@ -88,6 +91,13 @@ async def health_check():
             "llava": "connected" if llava_status else "disconnected",
             "search": "available",
             "image_processing": "available"
+        },
+        "memory": {
+            "total_ram_gb": round(memory_stats.total_ram_gb, 2),
+            "available_ram_gb": round(memory_stats.available_ram_gb, 2),
+            "used_ram_gb": round(memory_stats.used_ram_gb, 2),
+            "gpu_allocated_gb": round(memory_stats.gpu_allocated_gb, 2),
+            "process_memory_gb": round(memory_stats.process_memory_gb, 2)
         },
         "timestamp": time.time()
     }
@@ -108,6 +118,9 @@ async def search_by_image(
     - **max_results**: Maximum number of search results to return
     """
     start_time = time.time()
+    
+    # Log initial memory state
+    memory_manager.log_memory_usage("Request start")
     
     try:
         # Validate file
@@ -133,10 +146,21 @@ async def search_by_image(
         if not image_processor.validate_image(image_bytes):
             raise HTTPException(status_code=400, detail="Invalid image file")
         
+        # Check memory before processing
+        estimated_memory = image_processor.get_memory_usage_estimate(image_bytes)
+        if not memory_manager.check_memory_available(estimated_memory):
+            memory_manager.aggressive_cleanup()
+            if not memory_manager.check_memory_available(estimated_memory * 0.5):  # 50% of estimate
+                raise HTTPException(status_code=503, detail="Insufficient memory for image processing")
+        
         # Process image
         logger.info(f"Processing image: {file.filename}")
         processed_image, metadata = image_processor.preprocess_image(image_bytes)
         image_base64 = image_processor.image_to_base64(processed_image)
+        
+        logger.info(f"Image processed - Original: {metadata['original_size']}, " +
+                   f"Processed: {metadata['processed_size']}, " +
+                   f"Compression: {metadata.get('compression_ratio', 1.0):.2f}x")
         
         # Analyze with LLaVA
         logger.info("🚀 Starting LLaVA image analysis...")
@@ -171,6 +195,9 @@ async def search_by_image(
         
         processing_time = int((time.time() - start_time) * 1000)
         
+        # Final memory log
+        memory_manager.log_memory_usage("Request completed")
+        
         logger.info(f"Search completed in {processing_time}ms")
         
         return ImageSearchResponse(
@@ -182,10 +209,16 @@ async def search_by_image(
         )
         
     except HTTPException:
+        # Cleanup on HTTP exceptions
+        memory_manager.aggressive_cleanup()
         raise
     except Exception as e:
         logger.error(f"Error processing image search: {str(e)}")
         processing_time = int((time.time() - start_time) * 1000)
+        
+        # Cleanup on error
+        memory_manager.aggressive_cleanup()
+        memory_manager.log_memory_usage("Request failed - after cleanup")
         
         return ImageSearchResponse(
             success=False,
@@ -206,6 +239,34 @@ async def test_keyword_extraction(text: str):
         "enhanced_keywords": enhanced
     }
 
+@app.get("/memory/stats")
+async def get_memory_stats():
+    """Get current memory usage statistics"""
+    stats = memory_manager.get_memory_stats()
+    return {
+        "memory_stats": {
+            "total_ram_gb": round(stats.total_ram_gb, 2),
+            "available_ram_gb": round(stats.available_ram_gb, 2),
+            "used_ram_gb": round(stats.used_ram_gb, 2),
+            "memory_usage_percent": round((stats.used_ram_gb / stats.total_ram_gb) * 100, 1),
+            "gpu_allocated_gb": round(stats.gpu_allocated_gb, 2),
+            "gpu_reserved_gb": round(stats.gpu_reserved_gb, 2),
+            "process_memory_gb": round(stats.process_memory_gb, 2)
+        },
+        "should_cleanup": memory_manager.should_trigger_cleanup(),
+        "timestamp": time.time()
+    }
+
+@app.post("/memory/cleanup")
+async def trigger_memory_cleanup():
+    """Manually trigger memory cleanup"""
+    cleanup_stats = memory_manager.aggressive_cleanup()
+    return {
+        "message": "Memory cleanup completed",
+        "cleanup_stats": cleanup_stats,
+        "timestamp": time.time()
+    }
+
 @app.get("/search/mock")
 async def test_mock_search(keywords: str):
     """Test endpoint for mock search"""
@@ -215,6 +276,12 @@ async def test_mock_search(keywords: str):
 
 if __name__ == "__main__":
     import uvicorn
+    
+    # Log initial system info
+    memory_stats = memory_manager.get_memory_stats()
+    logger.info(f"🚀 Starting server with {memory_stats.total_ram_gb:.1f}GB total RAM")
+    logger.info(f"💾 Available RAM: {memory_stats.available_ram_gb:.1f}GB")
+    
     uvicorn.run(
         "app.main:app",
         host="0.0.0.0",

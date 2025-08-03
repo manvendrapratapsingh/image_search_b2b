@@ -5,6 +5,8 @@ import asyncio
 from typing import Dict, Any, Optional
 import logging
 from app.models.schemas import ExtractedKeywords, ProductAttribute
+from app.services.memory_manager import memory_manager
+from app.services.quantized_llava_service import QuantizedLLaVAService
 
 logger = logging.getLogger(__name__)
 
@@ -13,11 +15,49 @@ class LLaVAService:
         self.ollama_host = ollama_host
         self.model = model
         self.timeout = 120.0
+        self.quantized_service = QuantizedLLaVAService()
+        self.fallback_enabled = True
+        self.request_count = 0
+        self.max_requests_before_cleanup = 3
         
     async def analyze_image(self, image_base64: str, prompt: Optional[str] = None) -> ExtractedKeywords:
         if not prompt:
             prompt = self._get_default_prompt()
         
+        # Log memory before inference
+        memory_manager.log_memory_usage(f"Request {self.request_count + 1} - Before inference")
+        
+        # Check if we should trigger cleanup
+        if memory_manager.should_trigger_cleanup():
+            logger.info("🧹 Triggering memory cleanup before inference")
+            cleanup_stats = memory_manager.aggressive_cleanup()
+            logger.info(f"Cleanup freed {cleanup_stats['memory_freed_gb']:.2f}GB RAM")
+        
+        try:
+            # Try Ollama first (if available and memory allows)
+            if memory_manager.check_memory_available(2.0):  # Need ~2GB for Ollama request
+                return await self._try_ollama_inference(image_base64, prompt)
+            else:
+                logger.warning("🔄 Low memory detected, using quantized model directly")
+                return await self._use_quantized_fallback(image_base64, prompt)
+                
+        except Exception as e:
+            logger.warning(f"Ollama inference failed: {str(e)}")
+            if self.fallback_enabled:
+                logger.info("🔄 Falling back to quantized model")
+                return await self._use_quantized_fallback(image_base64, prompt)
+            else:
+                raise
+        finally:
+            self.request_count += 1
+            # Cleanup after every few requests
+            if self.request_count >= self.max_requests_before_cleanup:
+                logger.info(f"🧹 Cleanup after {self.request_count} requests")
+                memory_manager.aggressive_cleanup()
+                self.request_count = 0
+    
+    async def _try_ollama_inference(self, image_base64: str, prompt: str) -> ExtractedKeywords:
+        """Try inference with Ollama"""
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 payload = {
@@ -28,7 +68,8 @@ class LLaVAService:
                     "options": {
                         "temperature": 0.3,
                         "top_p": 0.9,
-                        "top_k": 40
+                        "top_k": 40,
+                        "num_ctx": 2048  # Limit context to save memory
                     }
                 }
                 
@@ -46,7 +87,7 @@ class LLaVAService:
                 
                 # LOG: LLaVA Raw Output
                 logger.info("="*80)
-                logger.info("🤖 LLAVA RAW OUTPUT DETECTED:")
+                logger.info("🤖 OLLAMA LLAVA OUTPUT:")
                 logger.info("="*80)
                 logger.info(f"📝 Full LLaVA Response: {raw_description}")
                 logger.info(f"📊 Response Length: {len(raw_description)} characters")
@@ -58,27 +99,50 @@ class LLaVAService:
                 parsed_result = self._parse_llava_response(raw_description)
                 
                 # LOG: Parsed Results
-                logger.info("🔍 LLAVA PARSING RESULTS:")
+                logger.info("🔍 OLLAMA LLAVA PARSING RESULTS:")
                 logger.info(f"📋 Extracted Keywords: {parsed_result.keywords}")
                 logger.info(f"🏷️ Extracted Attributes: {[f'{attr.name}:{attr.value}' for attr in parsed_result.attributes]}")
                 logger.info(f"🎯 Confidence Score: {parsed_result.confidence_score}")
                 logger.info("="*80)
                 
+                memory_manager.log_memory_usage("After Ollama inference")
                 return parsed_result
                 
         except httpx.TimeoutException:
             logger.error("LLaVA request timed out")
             raise Exception("Image analysis timed out. Please try again.")
         except Exception as e:
-            logger.error(f"LLaVA analysis failed: {str(e)}")
-            logger.info("🔄 Falling back to MOCK LLaVA response for demonstration...")
+            logger.error(f"Ollama LLaVA analysis failed: {str(e)}")
+            raise
+    
+    async def _use_quantized_fallback(self, image_base64: str, prompt: str) -> ExtractedKeywords:
+        """Use quantized model as fallback"""
+        try:
+            logger.info("🔄 Using quantized LLaVA model")
+            result = await self.quantized_service.analyze_image(image_base64, prompt)
+            
+            # LOG: Quantized Results
+            logger.info("="*80)
+            logger.info("🤖 QUANTIZED LLAVA RESULTS:")
+            logger.info("="*80)
+            logger.info(f"📋 Extracted Keywords: {result.keywords}")
+            logger.info(f"🏷️ Extracted Attributes: {[f'{attr.name}:{attr.value}' for attr in result.attributes]}")
+            logger.info(f"🎯 Confidence Score: {result.confidence_score}")
+            logger.info("="*80)
+            
+            memory_manager.log_memory_usage("After quantized inference")
+            return result
+            
+        except Exception as e:
+            logger.error(f"Quantized model also failed: {str(e)}")
+            logger.info("🔄 Falling back to MOCK response for demonstration...")
             
             # Generate realistic mock response
             mock_description = self._generate_mock_description()
             
             # LOG: Mock LLaVA Output
             logger.info("="*80)
-            logger.info("🤖 MOCK LLAVA OUTPUT (LLaVA not available):")
+            logger.info("🤖 MOCK LLAVA OUTPUT (All models failed):")
             logger.info("="*80)
             logger.info(f"📝 Mock LLaVA Response: {mock_description}")
             logger.info(f"📊 Response Length: {len(mock_description)} characters")
@@ -252,12 +316,25 @@ Be precise and use industry-standard terminology."""
         return random.choice(mock_descriptions)
 
     async def health_check(self) -> bool:
+        """Check health of both Ollama and quantized model"""
+        ollama_healthy = False
+        quantized_healthy = False
+        
+        # Check Ollama
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 response = await client.get(f"{self.ollama_host}/api/tags")
                 if response.status_code == 200:
                     models = response.json().get("models", [])
-                    return any(model.get("name") == self.model for model in models)
-                return False
+                    ollama_healthy = any(model.get("name") == self.model for model in models)
         except Exception:
-            return False
+            pass
+        
+        # Check quantized model
+        try:
+            quantized_healthy = self.quantized_service.health_check()
+        except Exception:
+            pass
+        
+        logger.info(f"Health check - Ollama: {ollama_healthy}, Quantized: {quantized_healthy}")
+        return ollama_healthy or quantized_healthy
